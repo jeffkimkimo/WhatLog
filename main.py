@@ -1,6 +1,7 @@
 import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
@@ -29,6 +30,7 @@ BOOKLIST_TABLE = "booklist"
 
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+MUSICBRAINZ_URL = "https://musicbrainz.org/ws/2"
 
 app = FastAPI(title="WhatReview API", version="0.3.1")
 
@@ -318,6 +320,66 @@ async def _openlibrary_get(path: str, params: Optional[Dict[str, Any]] = None) -
     return response.json()
 
 
+async def _musicbrainz_get(path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    url = f"{MUSICBRAINZ_URL}{path}"
+    query = {"fmt": "json"}
+    if params:
+        query.update(params)
+    headers = {
+        "User-Agent": "whatreview/0.1 (https://github.com/whatreview)",
+        "Accept": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.get(url, params=query, headers=headers)
+    except httpx.RequestError:
+        raise HTTPException(status_code=503, detail="MusicBrainz unavailable")
+    if response.status_code != 200:
+        raise HTTPException(status_code=500, detail="MusicBrainz request failed")
+    return response.json()
+
+
+async def _wikidata_get(entity_id: str) -> Dict[str, Any]:
+    url = f"https://www.wikidata.org/wiki/Special:EntityData/{entity_id}.json"
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.get(url)
+    except httpx.RequestError:
+        raise HTTPException(status_code=503, detail="Wikidata unavailable")
+    if response.status_code != 200:
+        raise HTTPException(status_code=500, detail="Wikidata request failed")
+    return response.json()
+
+
+async def _musicbrainz_artist_image_url(artist_id: str) -> Optional[str]:
+    data = await _musicbrainz_get(f"/artist/{artist_id}", {"inc": "url-rels"})
+    relations = data.get("relations", []) if isinstance(data, dict) else []
+    for relation in relations:
+        if relation.get("type") == "image":
+            resource = relation.get("url", {}).get("resource")
+            if resource:
+                return resource
+    wikidata_id = None
+    for relation in relations:
+        if relation.get("type") == "wikidata":
+            resource = relation.get("url", {}).get("resource", "")
+            if resource:
+                wikidata_id = resource.rsplit("/", 1)[-1]
+                break
+    if not wikidata_id:
+        return None
+    data = await _wikidata_get(wikidata_id)
+    entity = data.get("entities", {}).get(wikidata_id, {})
+    claims = entity.get("claims", {})
+    images = claims.get("P18", [])
+    if not images:
+        return None
+    filename = images[0].get("mainsnak", {}).get("datavalue", {}).get("value")
+    if not filename:
+        return None
+    return f"https://commons.wikimedia.org/wiki/Special:FilePath/{quote(filename)}?width=600"
+
+
 @app.get("/tmdb/search")
 async def tmdb_search(query: str) -> Dict[str, Any]:
     return _filter_adult_results(await _tmdb_get("/search/movie", {"query": query, "include_adult": False}))
@@ -395,6 +457,28 @@ async def openlibrary_trending(window: str) -> Dict[str, Any]:
     if window not in {"daily", "weekly", "monthly"}:
         raise HTTPException(status_code=400, detail="Invalid trending window")
     return await _openlibrary_get(f"/trending/{window}.json")
+
+
+@app.get("/musicbrainz/artist/{artist_id}/recordings/count")
+async def musicbrainz_artist_recordings_count(artist_id: str) -> Dict[str, Any]:
+    try:
+        data = await _musicbrainz_get("/recording", {"artist": artist_id, "limit": 1})
+        return {"count": data.get("count", 0)}
+    except HTTPException as exc:
+        if exc.status_code in {400, 404, 429, 500, 503}:
+            return {"count": 0}
+        raise
+
+
+@app.get("/musicbrainz/artist/{artist_id}/image")
+async def musicbrainz_artist_image(artist_id: str) -> Dict[str, Any]:
+    try:
+        image_url = await _musicbrainz_artist_image_url(artist_id)
+        return {"image_url": image_url or ""}
+    except HTTPException as exc:
+        if exc.status_code in {400, 404, 429, 500, 503}:
+            return {"image_url": ""}
+        raise
 
 
 @app.get("/openlibrary/authors/{author_id}")

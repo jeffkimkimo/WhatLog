@@ -62,6 +62,9 @@ const trackKey = (track) => {
   return `${track?.mbid || 'no-id'}-${track?.name || ''}-${artist}`
 }
 
+const normalizeArtistName = (value = '') => value.trim().toLowerCase()
+const normalizeTrackName = (value = '') => value.trim().toLowerCase()
+
 const App2 = ({ view, setView }) => {
   const [searchType, setSearchType] = useState('track')
   const [searchQuery, setSearchQuery] = useState('')
@@ -170,9 +173,52 @@ const App2 = ({ view, setView }) => {
         lastfmFetch({ method: 'artist.getTopTracks', artist: name, limit: 12, autocorrect: 1 })
       ])
       const tracks = await enrichTracks(top?.toptracks?.track || [])
-      setArtistModalData({ type: 'artist', artist: info?.artist || artist, tracks })
+      const artistData = info?.artist || artist
+      const mbid = artistData?.mbid || artist?.mbid || ''
+      let totalTracks = null
+      let imageUrl = ''
+      if (mbid) {
+        try {
+          const [countData, imageData] = await Promise.all([
+            apiFetch(`/musicbrainz/artist/${mbid}/recordings/count`),
+            apiFetch(`/musicbrainz/artist/${mbid}/image`)
+          ])
+          totalTracks = Number.isFinite(Number(countData?.count)) ? Number(countData.count) : null
+          imageUrl = imageData?.image_url || ''
+        } catch (_) {
+          totalTracks = null
+          imageUrl = ''
+        }
+      }
+      if (!totalTracks) {
+        const totalTracksRaw = top?.toptracks?.['@attr']?.total
+        totalTracks = Number.isFinite(Number(totalTracksRaw)) ? Number(totalTracksRaw) : null
+      }
+      setArtistModalData({
+        type: 'artist',
+        artist: { ...artistData, image_url: imageUrl || artistData?.image_url || '' },
+        tracks,
+        totalTracks
+      })
     } catch (error) {
       setArtistModalData({ type: 'error', message: error.message })
+    }
+  }
+
+  const openArtistCard = async (artist) => {
+    const mbid = artist?.mbid || ''
+    if (!mbid || artist?.image_url) {
+      openArtistDetail(artist)
+      return
+    }
+    setArtistModalOpen(true)
+    setArtistModalData({ type: 'loading' })
+    try {
+      const imageData = await apiFetch(`/musicbrainz/artist/${mbid}/image`)
+      const artistWithImage = { ...artist, image_url: imageData?.image_url || '' }
+      openArtistDetail(artistWithImage)
+    } catch (_) {
+      openArtistDetail(artist)
     }
   }
 
@@ -621,8 +667,9 @@ const App2 = ({ view, setView }) => {
                 <article
                   key={`artist-${artist.mbid || artist.name}-${index}`}
                   className="movie-card watch-card compact-card artist-card"
-                  onClick={() => openArtistDetail(artist)}
+                  onClick={() => openArtistCard(artist)}
                 >
+                  <div className="poster" style={posterStyle(artist)}></div>
                   <div className="movie-info">
                     <h3>{artist.name}</h3>
                     <p className="muted">
@@ -781,6 +828,29 @@ const App2 = ({ view, setView }) => {
                     <h2>{artistModalData.artist.name}</h2>
                     <p className="muted">{artistModalData.artist.tags?.tag?.[0]?.name || 'Artist'}</p>
                     <p>{artistModalData.artist.bio?.summary?.replace(/<[^>]+>/g, '') || 'No bio available.'}</p>
+                    {(() => {
+                      const tracks = artistModalData.tracks || []
+                      const artistName = normalizeArtistName(artistModalData.artist.name || '')
+                      const totalWorks = artistModalData.totalTracks || tracks.length
+                      const loggedCount = new Set(
+                        logs
+                          .filter((log) => normalizeArtistName(log.artist || '') === artistName)
+                          .map((log) => normalizeTrackName(log.track || ''))
+                      ).size
+                      const percent = totalWorks ? Math.round((loggedCount / totalWorks) * 100) : 0
+                      return (
+                        <div className="progress-card">
+                          <div className="progress-header">
+                            <span>Completed</span>
+                            <span>{loggedCount} / {totalWorks || 0}</span>
+                          </div>
+                          <div className="progress-bar">
+                            <div className="progress-fill" style={{ width: `${percent}%` }}></div>
+                          </div>
+                          <p className="muted">{percent}% of this artist's catalog logged.</p>
+                        </div>
+                      )
+                    })()}
                     <div className="works-grid">
                       {artistModalData.tracks.map((track, index) => {
                         const key = trackKey(track)

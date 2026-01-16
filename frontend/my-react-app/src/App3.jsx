@@ -276,7 +276,8 @@ const App3 = ({ view, setView }) => {
       setAuthorModalData({
         type: 'author',
         author: info,
-        works: items.map(normalizeBook)
+        works: items.map(normalizeBook),
+        totalWorks: Number.isFinite(works?.size) ? works.size : items.length
       })
     } catch (error) {
       setAuthorModalData({ type: 'error', message: error.message })
@@ -681,6 +682,27 @@ const App3 = ({ view, setView }) => {
                     <h2>{authorModalData.author.name}</h2>
                     <p className="muted">{authorModalData.author.personal_name || 'Author'}</p>
                     <p>{authorModalData.author.bio?.value || authorModalData.author.bio || 'No bio available.'}</p>
+                    {(() => {
+                      const authorName = (authorModalData.author.name || '').trim().toLowerCase()
+                      const totalWorks = authorModalData.totalWorks || 0
+                      const loggedCount = logs.reduce((count, log) => {
+                        const logAuthor = (log.author || '').trim().toLowerCase()
+                        return logAuthor === authorName ? count + 1 : count
+                      }, 0)
+                      const percent = totalWorks ? Math.round((loggedCount / totalWorks) * 100) : 0
+                      return (
+                        <div className="progress-card">
+                          <div className="progress-header">
+                            <span>Completed</span>
+                            <span>{loggedCount} / {totalWorks}</span>
+                          </div>
+                          <div className="progress-bar">
+                            <div className="progress-fill" style={{ width: `${percent}%` }}></div>
+                          </div>
+                          <p className="muted">{percent}% of this author’s catalog logged.</p>
+                        </div>
+                      )
+                    })()}
                     <div className="works-grid">
                       {authorModalData.works.map((work, index) => (
                         <button

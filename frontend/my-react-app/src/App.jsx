@@ -169,11 +169,12 @@ const App = () => {
         apiFetch(`/tmdb/person/${personId}`),
         apiFetch(`/tmdb/person/${personId}/movie_credits`)
       ])
+      const allCredits = dedupeById([...(credits.cast || []), ...(credits.crew || [])])
       const works = dedupeById([...(credits.cast || []), ...(credits.crew || [])])
         .filter((item) => item.poster_path)
         .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))
         .slice(0, 12)
-      setModalData({ type: 'person', person, works })
+      setModalData({ type: 'person', person, works, allCredits })
     } catch (error) {
       setModalData({ type: 'error', message: error.message })
     }
@@ -669,6 +670,29 @@ const App = () => {
                     <h2>{modalData.person.name}</h2>
                     <p className="muted">{modalData.person.known_for_department || 'Person'}</p>
                     <p>{modalData.person.biography || 'No biography available.'}</p>
+                    <div className="progress-card">
+                      {(() => {
+                        const credits = modalData.allCredits || []
+                        const totalWorks = credits.length
+                        const watchedCount = credits.reduce((count, credit) => {
+                          if (!credit?.id) return count
+                          return watches.some((watch) => watch.tmdb_id === credit.id) ? count + 1 : count
+                        }, 0)
+                        const percent = totalWorks ? Math.round((watchedCount / totalWorks) * 100) : 0
+                        return (
+                          <>
+                            <div className="progress-header">
+                              <span>Completed</span>
+                              <span>{watchedCount} / {totalWorks || 0}</span>
+                            </div>
+                            <div className="progress-bar">
+                              <div className="progress-fill" style={{ width: `${percent}%` }}></div>
+                            </div>
+                            <p className="muted">{percent}% of this person’s film work logged.</p>
+                          </>
+                        )
+                      })()}
+                    </div>
                     <div className="works-grid">
                       {modalData.works.map((work) => (
                         <button key={`work-${work.id}`} className="work-card" onClick={() => openMovieDetail(work.id)}>
