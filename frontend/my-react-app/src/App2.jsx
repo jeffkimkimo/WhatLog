@@ -47,7 +47,7 @@ const normalizeListenlist = (items) =>
   (items || []).filter((item) => item?.track && item?.artist)
 
 const normalizeLogs = (items) =>
-  (items || []).filter((item) => item?.track && item?.artist && (item?.logged_at || item?.listened_at))
+  (items || []).filter((item) => item?.track && item?.artist)
 
   const formatCount = (value) => {
     const number = Number(value)
@@ -77,7 +77,6 @@ const App2 = ({ view, setView }) => {
   const [aiPrompt, setAiPrompt] = useState('')
   const [artistModalOpen, setArtistModalOpen] = useState(false)
   const [artistModalData, setArtistModalData] = useState(null)
-  const [listenedDate, setListenedDate] = useState('')
   const [listenlist, setListenlist] = useState([])
   const [logs, setLogs] = useState([])
   const [status, setStatus] = useState('')
@@ -317,7 +316,7 @@ const App2 = ({ view, setView }) => {
   const logTrack = async (event) => {
     event.preventDefault()
     setLogStatus('')
-    if (!selectedTrack || !listenedDate) return
+    if (!selectedTrack) return
     if (isLogged(selectedTrack)) {
       setLogStatus('Song already logged.')
       return
@@ -330,8 +329,7 @@ const App2 = ({ view, setView }) => {
       body: JSON.stringify({
         track: normalized.name,
         artist: normalized.artist,
-        image_url: imageUrl || null,
-        listened_at: new Date(listenedDate).toISOString()
+        image_url: imageUrl || null
       })
     })
     const toRemove = listenlist.find(
@@ -342,7 +340,6 @@ const App2 = ({ view, setView }) => {
       await loadListenlist()
     }
     await loadLogs()
-    setListenedDate('')
     if (setView) setView('logged-songs')
   }
 
@@ -377,12 +374,13 @@ const App2 = ({ view, setView }) => {
     <div className="view view-songs active">
       {(view === 'songs' || !view) && (
         <section className="view view-songs active">
-          <section className="hero">
+          <section className="hero hero-song">
             <div className="hero-overlay"></div>
+            <div className="hero-beat"></div>
             <div className="hero-content">
-              <p className="eyebrow">Now You've Listened</p>
-              <h1>Your private song log</h1>
-              <p className="lead">Search songs, log your listens, and keep a diary that sounds like you.</p>
+              <p className="eyebrow">Now Playing</p>
+              <h1>A listening log that feels alive</h1>
+              <p className="lead">Track the songs that hit you right now. Search, save, and keep a log with rhythm.</p>
               <div className="hero-actions">
                 <button
                   className="primary"
@@ -390,17 +388,17 @@ const App2 = ({ view, setView }) => {
                     if (featuredTrack) selectTrack(featuredTrack)
                   }}
                 >
-                  Start logging
+                  Log a listen
                 </button>
                 <button className="ghost" onClick={() => setView && setView('listenlist')}>
-                  Browse your list
+                  Open listenlist
                 </button>
               </div>
             </div>
             <div className="hero-card" id="hero-track">
               <div className="hero-card-header">
-                <h2>Top pick</h2>
-                <p className="muted">From Last.fm</p>
+                <h2>Top track</h2>
+                <p className="muted">Curated from Last.fm</p>
               </div>
               <div className="hero-feature-body">
                 {featuredTrack ? (
@@ -408,7 +406,7 @@ const App2 = ({ view, setView }) => {
                     <h3>{featuredTrack.name}</h3>
                     <p className="muted">{featuredTrack.artist?.name || featuredTrack.artist}</p>
                     <button className="primary" onClick={() => selectTrack(featuredTrack)}>
-                      View details
+                      Start listening
                     </button>
                   </>
                 ) : (
@@ -643,7 +641,7 @@ const App2 = ({ view, setView }) => {
           <section className="panel" id="song-log-panel">
             <div className="panel-header">
               <h2>Log a song</h2>
-              <p className="muted">Add a listening entry with the date you played it.</p>
+              <p className="muted">Add a listening entry the moment you hear it.</p>
             </div>
             <div className="watch-content">
               <div className="watch-movie" id="selected-track">
@@ -660,16 +658,6 @@ const App2 = ({ view, setView }) => {
                 )}
               </div>
               <form id="song-form" className="watch-form" onSubmit={logTrack}>
-                <label>
-                  Listened date
-                  <input
-                    type="date"
-                    name="logged_at"
-                    value={listenedDate}
-                    onChange={(event) => setListenedDate(event.target.value)}
-                    required
-                  />
-                </label>
                 <button type="submit" className="primary">Save log</button>
               </form>
             </div>
@@ -755,7 +743,7 @@ const App2 = ({ view, setView }) => {
                     <h3>{log.track}</h3>
                     <p className="muted">{log.artist}</p>
                     <p className="muted">
-                      Logged {log.logged_at || log.listened_at ? new Date(log.logged_at || log.listened_at).toLocaleDateString() : ''}
+                      Logged {log.logged_at || log.listened_at || log.created_at ? new Date(log.logged_at || log.listened_at || log.created_at).toLocaleDateString() : ''}
                     </p>
                     <div className="card-actions">
                       <button

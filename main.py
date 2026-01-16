@@ -24,6 +24,8 @@ WATCHES_TABLE = "watches"
 WATCHLIST_TABLE = "watchlist"
 SONG_LOGS_TABLE = "song_logs"
 LISTENLIST_SONGS_TABLE = "listenlist_songs"
+BOOK_LOGS_TABLE = "book_logs"
+BOOKLIST_TABLE = "booklist"
 
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
@@ -60,13 +62,27 @@ class SongLogPayload(BaseModel):
     track: str = Field(max_length=300)
     artist: str = Field(max_length=300)
     image_url: Optional[str] = Field(default=None, max_length=500)
-    listened_at: datetime
+    listened_at: Optional[datetime] = None
 
 
 class ListenlistSongPayload(BaseModel):
     track: str = Field(max_length=300)
     artist: str = Field(max_length=300)
     image_url: Optional[str] = Field(default=None, max_length=500)
+
+
+class BookLogPayload(BaseModel):
+    ol_key: str = Field(max_length=120)
+    title: str = Field(max_length=300)
+    author: Optional[str] = Field(default=None, max_length=300)
+    cover_id: Optional[int] = None
+
+
+class BooklistPayload(BaseModel):
+    ol_key: str = Field(max_length=120)
+    title: str = Field(max_length=300)
+    author: Optional[str] = Field(default=None, max_length=300)
+    cover_id: Optional[int] = None
 
 def _require_env() -> None:
     missing = []
@@ -160,6 +176,26 @@ async def _exists_by_song(table: str, track: str, artist: str) -> bool:
             return False
         raise
 
+
+async def _exists_by_book(table: str, ol_key: str) -> bool:
+    try:
+        result = await _harperdb_request(
+            {
+                "operation": "search_by_value",
+                "schema": DB_SCHEMA,
+                "table": table,
+                "search_attribute": "ol_key",
+                "search_value": ol_key,
+            }
+        )
+        return bool(result)
+    except HTTPException as exc:
+        detail = str(exc.detail or "")
+        if "unknown attribute" in detail.lower() or "unknown column" in detail.lower():
+            # Table exists but doesn't have ol_key yet.
+            return False
+        raise
+
 _song_tables_ready = False
 
 
@@ -168,7 +204,14 @@ async def _init_db() -> None:
         await _ensure_schema()
     except HTTPException:
         pass
-    for table in (WATCHES_TABLE, WATCHLIST_TABLE, SONG_LOGS_TABLE, LISTENLIST_SONGS_TABLE):
+    for table in (
+        WATCHES_TABLE,
+        WATCHLIST_TABLE,
+        SONG_LOGS_TABLE,
+        LISTENLIST_SONGS_TABLE,
+        BOOK_LOGS_TABLE,
+        BOOKLIST_TABLE,
+    ):
         try:
             await _ensure_table(table, "id")
         except HTTPException:
@@ -266,6 +309,15 @@ async def _tmdb_get(path: str, params: Optional[Dict[str, Any]] = None) -> Dict[
     return response.json()
 
 
+async def _openlibrary_get(path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    url = f"https://openlibrary.org{path}"
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(url, params=params)
+    if response.status_code != 200:
+        raise HTTPException(status_code=500, detail="Open Library request failed")
+    return response.json()
+
+
 @app.get("/tmdb/search")
 async def tmdb_search(query: str) -> Dict[str, Any]:
     return _filter_adult_results(await _tmdb_get("/search/movie", {"query": query, "include_adult": False}))
@@ -320,6 +372,39 @@ async def tmdb_top() -> Dict[str, Any]:
 @app.get("/tmdb/trending-people")
 async def tmdb_trending_people() -> Dict[str, Any]:
     return _filter_adult_people(await _tmdb_get("/trending/person/week"))
+
+
+@app.get("/openlibrary/search")
+async def openlibrary_search(query: str) -> Dict[str, Any]:
+    return await _openlibrary_get("/search.json", {"q": query})
+
+
+@app.get("/openlibrary/works/{work_id}")
+async def openlibrary_work(work_id: str) -> Dict[str, Any]:
+    return await _openlibrary_get(f"/works/{work_id}.json")
+
+
+@app.get("/openlibrary/subject/{subject}")
+async def openlibrary_subject(subject: str, limit: int = 12) -> Dict[str, Any]:
+    return await _openlibrary_get(f"/subjects/{subject}.json", {"limit": limit})
+
+
+@app.get("/openlibrary/trending/{window}")
+async def openlibrary_trending(window: str) -> Dict[str, Any]:
+    window = window.lower()
+    if window not in {"daily", "weekly", "monthly"}:
+        raise HTTPException(status_code=400, detail="Invalid trending window")
+    return await _openlibrary_get(f"/trending/{window}.json")
+
+
+@app.get("/openlibrary/authors/{author_id}")
+async def openlibrary_author(author_id: str) -> Dict[str, Any]:
+    return await _openlibrary_get(f"/authors/{author_id}.json")
+
+
+@app.get("/openlibrary/authors/{author_id}/works")
+async def openlibrary_author_works(author_id: str, limit: int = 12) -> Dict[str, Any]:
+    return await _openlibrary_get(f"/authors/{author_id}/works.json", {"limit": limit})
 
 
 @app.post("/watches")
@@ -434,6 +519,7 @@ async def create_song_log(payload: SongLogPayload) -> Dict[str, str]:
         raise HTTPException(status_code=409, detail="Song already logged")
 
     now = datetime.now(timezone.utc)
+    listened_at = payload.listened_at or now
     log_id = str(uuid4())
 
     await _harperdb_request(
@@ -447,7 +533,7 @@ async def create_song_log(payload: SongLogPayload) -> Dict[str, str]:
                     "track": payload.track,
                     "artist": payload.artist,
                     "image_url": payload.image_url,
-                    "listened_at": payload.listened_at.isoformat(),
+                    "listened_at": listened_at.isoformat(),
                     "created_at": now.isoformat(),
                 }
             ],
@@ -537,6 +623,113 @@ async def delete_listenlist_song(item_id: str) -> Dict[str, str]:
     )
     return {"status": "deleted"}
 
+
+@app.post("/book-logs")
+async def create_book_log(payload: BookLogPayload) -> Dict[str, str]:
+    if await _exists_by_book(BOOK_LOGS_TABLE, payload.ol_key):
+        raise HTTPException(status_code=409, detail="Book already logged")
+
+    now = datetime.now(timezone.utc)
+    log_id = str(uuid4())
+
+    await _harperdb_request(
+        {
+            "operation": "insert",
+            "schema": DB_SCHEMA,
+            "table": BOOK_LOGS_TABLE,
+            "records": [
+                {
+                    "id": log_id,
+                    "ol_key": payload.ol_key,
+                    "title": payload.title,
+                    "author": payload.author,
+                    "cover_id": payload.cover_id,
+                    "created_at": now.isoformat(),
+                }
+            ],
+        }
+    )
+    return {"id": log_id}
+
+
+@app.get("/book-logs")
+async def list_book_logs() -> List[Dict[str, Any]]:
+    result = await _harperdb_request(
+        {
+            "operation": "sql",
+            "sql": f"SELECT * FROM {DB_SCHEMA}.{BOOK_LOGS_TABLE} ORDER BY __createdtime__ DESC",
+        }
+    )
+    return result
+
+
+@app.delete("/book-logs/{log_id}")
+async def delete_book_log(log_id: str) -> Dict[str, str]:
+    await _harperdb_request(
+        {
+            "operation": "delete",
+            "schema": DB_SCHEMA,
+            "table": BOOK_LOGS_TABLE,
+            "hash_values": [log_id],
+        }
+    )
+    return {"status": "deleted"}
+
+
+@app.post("/booklist")
+async def create_booklist(payload: BooklistPayload) -> Dict[str, str]:
+    if await _exists_by_book(BOOKLIST_TABLE, payload.ol_key):
+        raise HTTPException(status_code=409, detail="Already in booklist")
+    if await _exists_by_book(BOOK_LOGS_TABLE, payload.ol_key):
+        raise HTTPException(status_code=409, detail="Book already logged")
+
+    now = datetime.now(timezone.utc)
+    item_id = str(uuid4())
+
+    await _harperdb_request(
+        {
+            "operation": "insert",
+            "schema": DB_SCHEMA,
+            "table": BOOKLIST_TABLE,
+            "records": [
+                {
+                    "id": item_id,
+                    "ol_key": payload.ol_key,
+                    "title": payload.title,
+                    "author": payload.author,
+                    "cover_id": payload.cover_id,
+                    "added_at": now.isoformat(),
+                }
+            ],
+        }
+    )
+    return {"id": item_id}
+
+
+@app.get("/booklist")
+async def list_booklist() -> List[Dict[str, Any]]:
+    result = await _harperdb_request(
+        {
+            "operation": "sql",
+            "sql": f"SELECT * FROM {DB_SCHEMA}.{BOOKLIST_TABLE} ORDER BY added_at DESC",
+        }
+    )
+    return result
+
+
+@app.delete("/booklist/{item_id}")
+async def delete_booklist(item_id: str) -> Dict[str, str]:
+    await _harperdb_request(
+        {
+            "operation": "delete",
+            "schema": DB_SCHEMA,
+            "table": BOOKLIST_TABLE,
+            "hash_values": [item_id],
+        }
+    )
+    return {"status": "deleted"}
+
+
 @app.post("/ai/recommend")
 async def ai_recommend(payload: RecommendPayload) -> Dict[str, Any]:
     prompt = (payload.prompt or "").strip()
@@ -604,6 +797,18 @@ async def ai_song_recommend(payload: RecommendPayload) -> Dict[str, Any]:
         "You are SongBuddy, a friendly music recommender. "
         "Recommend songs or artists only, not podcasts. Provide 5 concise picks with one-line reasons.\n\n"
         f"User prompt: {prompt or 'anything good to listen to'}"
+    )
+    reply = await _ollama_chat(full_prompt)
+    return {"reply": reply}
+
+
+@app.post("/ai/book-recommend")
+async def ai_book_recommend(payload: RecommendPayload) -> Dict[str, Any]:
+    prompt = (payload.prompt or "").strip()
+    full_prompt = (
+        "You are BookBuddy, a friendly book recommender. "
+        "Recommend books only, not audiobooks. Provide 5 concise picks with one-line reasons.\n\n"
+        f"User prompt: {prompt or 'anything good to read'}"
     )
     reply = await _ollama_chat(full_prompt)
     return {"reply": reply}

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import App2 from './App2.jsx'
+import App3 from './App3.jsx'
 
 const API_BASE = 'http://localhost:8000'
 const IMAGE_BASE = 'https://image.tmdb.org/t/p/w500'
@@ -39,6 +40,8 @@ const App = () => {
   const [logStatus, setLogStatus] = useState('')
   const historyReady = useRef(false)
   const skipHistoryPush = useRef(false)
+  const isSongView = ['songs', 'listenlist', 'logged-songs', 'log-song'].includes(view)
+  const isBookView = ['books', 'booklist', 'logged-books', 'log-book'].includes(view)
 
   const isInWatchlist = (movieId) => watchlist.some((item) => item.tmdb_id === movieId)
   const isLogged = (movieId) => watches.some((item) => item.tmdb_id === movieId)
@@ -260,7 +263,7 @@ const App = () => {
         </div>
         {view !== 'landing' && (
           <nav className="nav">
-            {view === 'songs' || view === 'listenlist' || view === 'logged-songs' || view === 'log-song' ? (
+            {isSongView ? (
               <>
                 <button className={`nav-btn ${view === 'songs' ? 'active' : ''}`} onClick={() => setView('songs')}>
                   Home
@@ -270,6 +273,18 @@ const App = () => {
                 </button>
                 <button className={`nav-btn ${view === 'logged-songs' ? 'active' : ''}`} onClick={() => setView('logged-songs')}>
                   Logged Songs
+                </button>
+              </>
+            ) : isBookView ? (
+              <>
+                <button className={`nav-btn ${view === 'books' ? 'active' : ''}`} onClick={() => setView('books')}>
+                  Home
+                </button>
+                <button className={`nav-btn ${view === 'booklist' ? 'active' : ''}`} onClick={() => setView('booklist')}>
+                  Booklist
+                </button>
+                <button className={`nav-btn ${view === 'logged-books' ? 'active' : ''}`} onClick={() => setView('logged-books')}>
+                  Logged Books
                 </button>
               </>
             ) : (
@@ -294,12 +309,13 @@ const App = () => {
           <div className="landing-water"></div>
           <div className="landing-content">
             <p className="eyebrow">Welcome to WhatLog</p>
-            <h1>Log the stories you hear and see.</h1>
+            <h1>Log the stories you hear, see and read.</h1>
             <p className="lead">Track movies and songs in one calm place. Start by choosing what you want to log.</p>
           </div>
           <div className="landing-actions">
             <button className="primary" onClick={() => setView('movies')}>Log Movies</button>
             <button className="ghost" onClick={() => setView('songs')}>Log Songs</button>
+            <button className="ghost" onClick={() => setView('books')}>Log Books</button>
           </div>
         </section>
       )}
@@ -579,6 +595,10 @@ const App = () => {
 
       {(view === 'songs' || view === 'listenlist' || view === 'logged-songs' || view === 'log-song') && (
         <App2 view={view} setView={setView} />
+      )}
+
+      {(view === 'books' || view === 'booklist' || view === 'logged-books' || view === 'log-book') && (
+        <App3 view={view} setView={setView} />
       )}
 
       {modalOpen && (
