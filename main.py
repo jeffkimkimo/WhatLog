@@ -1,0 +1,609 @@
+import os
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
+if not TMDB_API_KEY:
+    TMDB_API_KEY = "475fcb9fd1e90f52c4e296663c9095cf"
+
+HARPERDB_URL = os.getenv("HARPERDB_URL", "").strip().rstrip("/")
+HARPERDB_USERNAME = os.getenv("HARPERDB_USERNAME", "").strip()
+HARPERDB_PASSWORD = os.getenv("HARPERDB_PASSWORD", "").strip()
+
+DB_SCHEMA = os.getenv("HARPERDB_SCHEMA", "whatreview")
+WATCHES_TABLE = "watches"
+WATCHLIST_TABLE = "watchlist"
+SONG_LOGS_TABLE = "song_logs"
+LISTENLIST_SONGS_TABLE = "listenlist_songs"
+
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+
+app = FastAPI(title="WhatReview API", version="0.3.1")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class WatchPayload(BaseModel):
+    tmdb_id: int
+    tmdb_title: Optional[str] = Field(default=None, max_length=300)
+    poster_path: Optional[str] = Field(default=None, max_length=300)
+    watched_at: datetime
+
+
+class RecommendPayload(BaseModel):
+    prompt: Optional[str] = None
+
+
+class WatchlistPayload(BaseModel):
+    tmdb_id: int
+    tmdb_title: Optional[str] = Field(default=None, max_length=300)
+    poster_path: Optional[str] = Field(default=None, max_length=300)
+
+
+class SongLogPayload(BaseModel):
+    track: str = Field(max_length=300)
+    artist: str = Field(max_length=300)
+    image_url: Optional[str] = Field(default=None, max_length=500)
+    listened_at: datetime
+
+
+class ListenlistSongPayload(BaseModel):
+    track: str = Field(max_length=300)
+    artist: str = Field(max_length=300)
+    image_url: Optional[str] = Field(default=None, max_length=500)
+
+def _require_env() -> None:
+    missing = []
+    for key in ("HARPERDB_URL", "HARPERDB_USERNAME", "HARPERDB_PASSWORD"):
+        if not os.getenv(key):
+            missing.append(key)
+    if missing:
+        raise RuntimeError(f"Missing required env vars: {', '.join(missing)}")
+
+
+def _basic_auth_header(username: str, password: str) -> str:
+    import base64
+
+    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("utf-8")
+    return f"Basic {token}"
+
+
+async def _harperdb_request(payload: Dict[str, Any]) -> Any:
+    if not HARPERDB_URL:
+        raise HTTPException(status_code=500, detail="HARPERDB_URL is not set")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": _basic_auth_header(HARPERDB_USERNAME, HARPERDB_PASSWORD),
+    }
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(f"{HARPERDB_URL}/", json=payload, headers=headers)
+
+    if response.status_code != 200:
+        detail = f"HarperDB error {response.status_code}"
+        try:
+            detail = f"{detail}: {response.text}"
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=detail)
+
+    data = response.json()
+    if isinstance(data, dict) and data.get("error"):
+        raise HTTPException(status_code=500, detail=data["error"])
+    return data
+
+
+async def _ensure_schema() -> None:
+    await _harperdb_request({"operation": "create_schema", "schema": DB_SCHEMA})
+
+
+async def _ensure_table(table: str, hash_attribute: str) -> None:
+    await _harperdb_request(
+        {
+            "operation": "create_table",
+            "schema": DB_SCHEMA,
+            "table": table,
+            "hash_attribute": hash_attribute,
+        }
+    )
+
+
+
+async def _exists_by_tmdb(table: str, tmdb_id: int) -> bool:
+    result = await _harperdb_request(
+        {
+            "operation": "search_by_value",
+            "schema": DB_SCHEMA,
+            "table": table,
+            "search_attribute": "tmdb_id",
+            "search_value": tmdb_id,
+        }
+    )
+    return bool(result)
+
+
+async def _exists_by_song(table: str, track: str, artist: str) -> bool:
+    safe_track = track.replace("'", "''")
+    safe_artist = artist.replace("'", "''")
+    try:
+        result = await _harperdb_request(
+            {
+                "operation": "sql",
+                "sql": (
+                    f"SELECT id FROM {DB_SCHEMA}.{table} "
+                    f"WHERE track = '{safe_track}' AND artist = '{safe_artist}' LIMIT 1"
+                ),
+            }
+        )
+        return bool(result)
+    except HTTPException as exc:
+        detail = str(exc.detail or "")
+        if "unknown column" in detail.lower():
+            # Table is new and doesn't have track/artist columns yet.
+            return False
+        raise
+
+_song_tables_ready = False
+
+
+async def _init_db() -> None:
+    try:
+        await _ensure_schema()
+    except HTTPException:
+        pass
+    for table in (WATCHES_TABLE, WATCHLIST_TABLE, SONG_LOGS_TABLE, LISTENLIST_SONGS_TABLE):
+        try:
+            await _ensure_table(table, "id")
+        except HTTPException:
+            pass
+
+
+async def _ensure_song_tables() -> None:
+    global _song_tables_ready
+    if _song_tables_ready:
+        return
+    try:
+        await _ensure_schema()
+    except HTTPException:
+        pass
+    for table in (SONG_LOGS_TABLE, LISTENLIST_SONGS_TABLE):
+        try:
+            await _ensure_table(table, "id")
+        except HTTPException:
+            pass
+    _song_tables_ready = True
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    _require_env()
+    await _init_db()
+
+
+
+async def _ollama_chat(prompt: str) -> str:
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": [
+            {"role": "system", "content": "You are MovieBuddy, a friendly movie recommender. Only recommend movies, never TV shows. Give concise, specific picks."},
+            {"role": "user", "content": prompt},
+        ],
+        "stream": False,
+    }
+    async with httpx.AsyncClient(timeout=60) as client:
+        response = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
+    if response.status_code != 200:
+        raise HTTPException(status_code=500, detail="Ollama request failed")
+    data = response.json()
+    return data.get("message", {}).get("content", "")
+
+
+
+
+@app.get("/health")
+async def health() -> Dict[str, str]:
+    return {"status": "ok"}
+
+
+
+
+def _filter_adult_results(data: Dict[str, Any]) -> Dict[str, Any]:
+    results = data.get("results")
+    if isinstance(results, list):
+        data = {**data, "results": [item for item in results if not item.get("adult")]}
+    return data
+
+
+
+
+def _filter_adult_people(data: Dict[str, Any]) -> Dict[str, Any]:
+    results = data.get("results")
+    if not isinstance(results, list):
+        return data
+    filtered = []
+    for person in results:
+        if person.get("adult"):
+            continue
+        known_for = person.get("known_for") or []
+        if any(item.get("adult") for item in known_for if isinstance(item, dict)):
+            continue
+        filtered.append(person)
+    return {**data, "results": filtered}
+
+
+def _filter_adult_list(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [item for item in items if not item.get("adult")]
+
+
+async def _tmdb_get(path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if not TMDB_API_KEY:
+        raise HTTPException(status_code=500, detail="TMDB_API_KEY is not set")
+    url = f"https://api.themoviedb.org/3{path}"
+    query = {"api_key": TMDB_API_KEY}
+    if params:
+        query.update(params)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(url, params=query)
+    if response.status_code != 200:
+        raise HTTPException(status_code=500, detail="TMDB request failed")
+    return response.json()
+
+
+@app.get("/tmdb/search")
+async def tmdb_search(query: str) -> Dict[str, Any]:
+    return _filter_adult_results(await _tmdb_get("/search/movie", {"query": query, "include_adult": False}))
+
+
+@app.get("/tmdb/search/person")
+async def tmdb_search_person(query: str) -> Dict[str, Any]:
+    return _filter_adult_people(await _tmdb_get("/search/person", {"query": query, "include_adult": False}))
+
+
+@app.get("/tmdb/movie/{movie_id}")
+async def tmdb_movie(movie_id: int) -> Dict[str, Any]:
+    return await _tmdb_get(f"/movie/{movie_id}")
+
+
+@app.get("/tmdb/credits/{movie_id}")
+async def tmdb_credits(movie_id: int) -> Dict[str, Any]:
+    return await _tmdb_get(f"/movie/{movie_id}/credits")
+
+
+@app.get("/tmdb/videos/{movie_id}")
+async def tmdb_videos(movie_id: int) -> Dict[str, Any]:
+    return await _tmdb_get(f"/movie/{movie_id}/videos")
+
+
+@app.get("/tmdb/person/{person_id}")
+async def tmdb_person(person_id: int) -> Dict[str, Any]:
+    data = await _tmdb_get(f"/person/{person_id}")
+    if data.get("adult"):
+        raise HTTPException(status_code=404, detail="Person not found")
+    return data
+
+
+@app.get("/tmdb/person/{person_id}/movie_credits")
+async def tmdb_person_credits(person_id: int) -> Dict[str, Any]:
+    data = await _tmdb_get(f"/person/{person_id}/movie_credits")
+    data["cast"] = _filter_adult_list(data.get("cast", []))
+    data["crew"] = _filter_adult_list(data.get("crew", []))
+    return data
+
+
+@app.get("/tmdb/trending")
+async def tmdb_trending() -> Dict[str, Any]:
+    return _filter_adult_results(await _tmdb_get("/trending/movie/week"))
+
+
+@app.get("/tmdb/top")
+async def tmdb_top() -> Dict[str, Any]:
+    return _filter_adult_results(await _tmdb_get("/movie/top_rated"))
+
+
+@app.get("/tmdb/trending-people")
+async def tmdb_trending_people() -> Dict[str, Any]:
+    return _filter_adult_people(await _tmdb_get("/trending/person/week"))
+
+
+@app.post("/watches")
+async def create_watch(payload: WatchPayload) -> Dict[str, str]:
+    if await _exists_by_tmdb(WATCHES_TABLE, payload.tmdb_id):
+        raise HTTPException(status_code=409, detail="Movie already logged")
+
+    now = datetime.now(timezone.utc)
+    watch_id = str(uuid4())
+
+    await _harperdb_request(
+        {
+            "operation": "insert",
+            "schema": DB_SCHEMA,
+            "table": WATCHES_TABLE,
+            "records": [
+                {
+                    "id": watch_id,
+                    "tmdb_id": payload.tmdb_id,
+                    "tmdb_title": payload.tmdb_title,
+                    "poster_path": payload.poster_path,
+                    "watched_at": payload.watched_at.isoformat(),
+                    "created_at": now.isoformat(),
+                }
+            ],
+        }
+    )
+    return {"id": watch_id}
+
+
+@app.get("/watches")
+async def list_watches() -> List[Dict[str, Any]]:
+    result = await _harperdb_request(
+        {
+            "operation": "sql",
+            "sql": f"SELECT * FROM {DB_SCHEMA}.{WATCHES_TABLE} ORDER BY watched_at DESC",
+        }
+    )
+    return result
+
+
+@app.delete("/watches/{watch_id}")
+async def delete_watch(watch_id: str) -> Dict[str, str]:
+    await _harperdb_request(
+        {
+            "operation": "delete",
+            "schema": DB_SCHEMA,
+            "table": WATCHES_TABLE,
+            "hash_values": [watch_id],
+        }
+    )
+    return {"status": "deleted"}
+
+
+@app.post("/watchlist")
+async def create_watchlist(payload: WatchlistPayload) -> Dict[str, str]:
+    if await _exists_by_tmdb(WATCHLIST_TABLE, payload.tmdb_id):
+        raise HTTPException(status_code=409, detail="Already in watchlist")
+    if await _exists_by_tmdb(WATCHES_TABLE, payload.tmdb_id):
+        raise HTTPException(status_code=409, detail="Movie already logged")
+
+    now = datetime.now(timezone.utc)
+    item_id = str(uuid4())
+
+    await _harperdb_request(
+        {
+            "operation": "insert",
+            "schema": DB_SCHEMA,
+            "table": WATCHLIST_TABLE,
+            "records": [
+                {
+                    "id": item_id,
+                    "tmdb_id": payload.tmdb_id,
+                    "tmdb_title": payload.tmdb_title,
+                    "poster_path": payload.poster_path,
+                    "added_at": now.isoformat(),
+                }
+            ],
+        }
+    )
+    return {"id": item_id}
+
+
+@app.get("/watchlist")
+async def list_watchlist() -> List[Dict[str, Any]]:
+    result = await _harperdb_request(
+        {
+            "operation": "sql",
+            "sql": f"SELECT * FROM {DB_SCHEMA}.{WATCHLIST_TABLE} ORDER BY added_at DESC",
+        }
+    )
+    return result
+
+
+@app.delete("/watchlist/{item_id}")
+async def delete_watchlist(item_id: str) -> Dict[str, str]:
+    await _harperdb_request(
+        {
+            "operation": "delete",
+            "schema": DB_SCHEMA,
+            "table": WATCHLIST_TABLE,
+            "hash_values": [item_id],
+        }
+    )
+    return {"status": "deleted"}
+
+
+@app.post("/song-logs")
+async def create_song_log(payload: SongLogPayload) -> Dict[str, str]:
+    await _ensure_song_tables()
+    if await _exists_by_song(SONG_LOGS_TABLE, payload.track, payload.artist):
+        raise HTTPException(status_code=409, detail="Song already logged")
+
+    now = datetime.now(timezone.utc)
+    log_id = str(uuid4())
+
+    await _harperdb_request(
+        {
+            "operation": "insert",
+            "schema": DB_SCHEMA,
+            "table": SONG_LOGS_TABLE,
+            "records": [
+                {
+                    "id": log_id,
+                    "track": payload.track,
+                    "artist": payload.artist,
+                    "image_url": payload.image_url,
+                    "listened_at": payload.listened_at.isoformat(),
+                    "created_at": now.isoformat(),
+                }
+            ],
+        }
+    )
+    return {"id": log_id}
+
+
+@app.get("/song-logs")
+async def list_song_logs() -> List[Dict[str, Any]]:
+    await _ensure_song_tables()
+    result = await _harperdb_request(
+        {
+            "operation": "sql",
+            "sql": f"SELECT * FROM {DB_SCHEMA}.{SONG_LOGS_TABLE} ORDER BY __createdtime__ DESC",
+        }
+    )
+    return result
+
+
+@app.delete("/song-logs/{log_id}")
+async def delete_song_log(log_id: str) -> Dict[str, str]:
+    await _ensure_song_tables()
+    await _harperdb_request(
+        {
+            "operation": "delete",
+            "schema": DB_SCHEMA,
+            "table": SONG_LOGS_TABLE,
+            "hash_values": [log_id],
+        }
+    )
+    return {"status": "deleted"}
+
+
+@app.post("/listenlist-songs")
+async def create_listenlist_song(payload: ListenlistSongPayload) -> Dict[str, str]:
+    await _ensure_song_tables()
+    if await _exists_by_song(LISTENLIST_SONGS_TABLE, payload.track, payload.artist):
+        raise HTTPException(status_code=409, detail="Already in listenlist")
+    if await _exists_by_song(SONG_LOGS_TABLE, payload.track, payload.artist):
+        raise HTTPException(status_code=409, detail="Song already logged")
+
+    now = datetime.now(timezone.utc)
+    item_id = str(uuid4())
+
+    await _harperdb_request(
+        {
+            "operation": "insert",
+            "schema": DB_SCHEMA,
+            "table": LISTENLIST_SONGS_TABLE,
+            "records": [
+                {
+                    "id": item_id,
+                    "track": payload.track,
+                    "artist": payload.artist,
+                    "image_url": payload.image_url,
+                    "added_at": now.isoformat(),
+                }
+            ],
+        }
+    )
+    return {"id": item_id}
+
+
+@app.get("/listenlist-songs")
+async def list_listenlist_songs() -> List[Dict[str, Any]]:
+    await _ensure_song_tables()
+    result = await _harperdb_request(
+        {
+            "operation": "sql",
+            "sql": f"SELECT * FROM {DB_SCHEMA}.{LISTENLIST_SONGS_TABLE} ORDER BY __createdtime__ DESC",
+        }
+    )
+    return result
+
+
+@app.delete("/listenlist-songs/{item_id}")
+async def delete_listenlist_song(item_id: str) -> Dict[str, str]:
+    await _ensure_song_tables()
+    await _harperdb_request(
+        {
+            "operation": "delete",
+            "schema": DB_SCHEMA,
+            "table": LISTENLIST_SONGS_TABLE,
+            "hash_values": [item_id],
+        }
+    )
+    return {"status": "deleted"}
+
+@app.post("/ai/recommend")
+async def ai_recommend(payload: RecommendPayload) -> Dict[str, Any]:
+    prompt = (payload.prompt or "").strip()
+    search_data = {}
+    trending_data = _filter_adult_results(await _tmdb_get("/trending/movie/week"))
+    top_data = _filter_adult_results(await _tmdb_get("/movie/top_rated"))
+    if prompt:
+        search_data = await _tmdb_get("/search/movie", {"query": prompt, "include_adult": False})
+        search_data = _filter_adult_results(search_data)
+    def _summarize(items):
+        lines = []
+        for item in (items or [])[:6]:
+            title = item.get("title") or "Unknown"
+            date = item.get("release_date") or ""
+            overview = (item.get("overview") or "").replace("\n", " ")
+            if len(overview) > 160:
+                overview = overview[:157] + "..."
+            lines.append(f"- {title} ({date}): {overview}")
+        return "\n".join(lines) if lines else "(none)"
+    def _pick_ids(items, limit=3):
+        ids = []
+        for item in (items or []):
+            movie_id = item.get("id")
+            if movie_id and movie_id not in ids:
+                ids.append(movie_id)
+            if len(ids) >= limit:
+                break
+        return ids
+    async def _credits_block(ids):
+        lines = []
+        for movie_id in ids:
+            movie = await _tmdb_get(f"/movie/{movie_id}")
+            if movie.get("adult"):
+                continue
+            credits = await _tmdb_get(f"/movie/{movie_id}/credits")
+            director = next((p for p in credits.get("crew", []) if p.get("job") == "Director"), None)
+            cast = [p.get("name") for p in credits.get("cast", [])[:4] if p.get("name")]
+            title = movie.get("title") or "Unknown"
+            director_name = director.get("name") if director else "Unknown"
+            cast_str = ", ".join(cast) if cast else "Unknown"
+            lines.append(f"- {title} | Director: {director_name} | Cast: {cast_str}")
+        return "\n".join(lines) if lines else "(none)"
+    search_block = _summarize(search_data.get("results"))
+    trending_block = _summarize(trending_data.get("results"))
+    top_block = _summarize(top_data.get("results"))
+    credit_ids = _pick_ids((search_data.get("results") or []) or (trending_data.get("results") or []))
+    credits_block = await _credits_block(credit_ids)
+    full_prompt = (
+        "You are MovieBuddy. Use the TMDB data below to answer. "
+        "Only recommend movies, never TV shows. Provide 5 picks with one-line reasons.\n\n"
+        f"User prompt: {prompt or 'any good movies'}\n\n"
+        "TMDB search results:\n" + search_block + "\n\n"
+        "TMDB trending movies:\n" + trending_block + "\n\n"
+        "TMDB top rated movies:\n" + top_block + "\n\n"
+        "TMDB credits (director + top cast):\n" + credits_block
+    )
+    reply = await _ollama_chat(full_prompt)
+    return {"reply": reply}
+
+
+@app.post("/ai/song-recommend")
+async def ai_song_recommend(payload: RecommendPayload) -> Dict[str, Any]:
+    prompt = (payload.prompt or "").strip()
+    full_prompt = (
+        "You are SongBuddy, a friendly music recommender. "
+        "Recommend songs or artists only, not podcasts. Provide 5 concise picks with one-line reasons.\n\n"
+        f"User prompt: {prompt or 'anything good to listen to'}"
+    )
+    reply = await _ollama_chat(full_prompt)
+    return {"reply": reply}
