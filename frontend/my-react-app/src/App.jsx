@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import App2 from './App2.jsx'
 import App3 from './App3.jsx'
+import App4 from './App4.jsx'
 
 const API_BASE = 'http://localhost:8000'
 const IMAGE_BASE = 'https://image.tmdb.org/t/p/w500'
@@ -17,7 +18,7 @@ const dedupeById = (items = []) => {
 }
 
 const App = () => {
-  const [view, setView] = useState('landing')
+  const [view, setView] = useState('hub')
   const [searchType, setSearchType] = useState('movie')
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState([])
@@ -42,6 +43,7 @@ const App = () => {
   const skipHistoryPush = useRef(false)
   const isSongView = ['songs', 'listenlist', 'logged-songs', 'log-song'].includes(view)
   const isBookView = ['books', 'booklist', 'logged-books', 'log-book'].includes(view)
+  const isWhatLogView = view !== 'hub' && view !== 'whatsong'
 
   const isInWatchlist = (movieId) => watchlist.some((item) => item.tmdb_id === movieId)
   const isLogged = (movieId) => watches.some((item) => item.tmdb_id === movieId)
@@ -103,7 +105,7 @@ const App = () => {
 
   useEffect(() => {
     const handlePop = (event) => {
-      const nextView = event.state?.view || 'landing'
+      const nextView = event.state?.view || 'hub'
       skipHistoryPush.current = true
       setView(nextView)
     }
@@ -258,11 +260,15 @@ const App = () => {
   return (
     <div className="page">
       <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">W</span>
-          <span className="brand-name">WhatLog</span>
-        </div>
-        {view !== 'landing' && (
+        {view !== 'hub' ? (
+          <div className="brand">
+            <span className="brand-mark">W</span>
+            <span className="brand-name">WhatLog</span>
+          </div>
+        ) : (
+          <div></div>
+        )}
+        {view !== 'landing' && isWhatLogView && (
           <nav className="nav">
             {isSongView ? (
               <>
@@ -304,6 +310,21 @@ const App = () => {
           </nav>
         )}
       </header>
+
+      {view === 'hub' && (
+        <section className="landing-hero landing-hub">
+          <div className="landing-water"></div>
+          <div className="landing-content">
+            <p className="eyebrow">Welcome to What</p>
+            <h1>The home for the What platform.</h1>
+            <p className="lead">Choose a product to jump in.</p>
+          </div>
+          <div className="landing-actions">
+            <button className="primary" onClick={() => setView('landing')}>WhatLog</button>
+            <button className="ghost" onClick={() => setView('whatsong')}>WhatSong</button>
+          </div>
+        </section>
+      )}
 
       {view === 'landing' && (
         <section className="landing-hero">
@@ -600,6 +621,10 @@ const App = () => {
 
       {(view === 'books' || view === 'booklist' || view === 'logged-books' || view === 'log-book') && (
         <App3 view={view} setView={setView} />
+      )}
+
+      {view === 'whatsong' && (
+        <App4 setView={setView} />
       )}
 
       {modalOpen && (

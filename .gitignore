@@ -1,8 +1,8 @@
 # Sensitive/local files
-personal.py
+./personal.py
 __pycache__/
 *.pyc
-.env
+*.env
 .env.*
 .venv/
 venv/

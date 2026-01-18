@@ -1,4 +1,5 @@
 import os
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -6,7 +7,7 @@ from uuid import uuid4
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -30,6 +31,19 @@ BOOKLIST_TABLE = "booklist"
 
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+SHAZAM_API_KEY = os.getenv("SHAZAM_API_KEY", "").strip()
+SHAZAM_BASE_URL = os.getenv("SHAZAM_BASE_URL", "https://shazam-api.com/api").strip().rstrip("/")
+LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "").strip()
+try:
+    from personal import SHAZAM_API_KEY as _PERSONAL_SHAZAM_KEY  # type: ignore
+    from personal import SHAZAM_BASE_URL as _PERSONAL_SHAZAM_URL  # type: ignore
+except Exception:
+    _PERSONAL_SHAZAM_KEY = ""
+    _PERSONAL_SHAZAM_URL = ""
+if not SHAZAM_API_KEY:
+    SHAZAM_API_KEY = str(_PERSONAL_SHAZAM_KEY or "").strip()
+if not SHAZAM_BASE_URL and _PERSONAL_SHAZAM_URL:
+    SHAZAM_BASE_URL = str(_PERSONAL_SHAZAM_URL).strip().rstrip("/")
 MUSICBRAINZ_URL = "https://musicbrainz.org/ws/2"
 
 app = FastAPI(title="WhatReview API", version="0.3.1")
@@ -380,6 +394,35 @@ async def _musicbrainz_artist_image_url(artist_id: str) -> Optional[str]:
     return f"https://commons.wikimedia.org/wiki/Special:FilePath/{quote(filename)}?width=600"
 
 
+async def _lastfm_track_image(track: str, artist: str) -> Optional[str]:
+    if not LASTFM_API_KEY:
+        return None
+    params = {
+        "method": "track.getInfo",
+        "track": track,
+        "artist": artist,
+        "autocorrect": 1,
+        "api_key": LASTFM_API_KEY,
+        "format": "json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get("https://ws.audioscrobbler.com/2.0/", params=params)
+    except httpx.RequestError:
+        return None
+    if response.status_code != 200:
+        return None
+    data = response.json()
+    images = data.get("track", {}).get("album", {}).get("image", [])
+    for size in ("extralarge", "large", "medium"):
+        for item in images:
+            if item.get("size") == size and item.get("#text"):
+                return item["#text"]
+    for item in images:
+        if item.get("#text"):
+            return item["#text"]
+    return None
+
 @app.get("/tmdb/search")
 async def tmdb_search(query: str) -> Dict[str, Any]:
     return _filter_adult_results(await _tmdb_get("/search/movie", {"query": query, "include_adult": False}))
@@ -479,6 +522,52 @@ async def musicbrainz_artist_image(artist_id: str) -> Dict[str, Any]:
         if exc.status_code in {400, 404, 429, 500, 503}:
             return {"image_url": ""}
         raise
+
+
+async def _shazam_recognize(file: Optional[UploadFile], url: Optional[str]) -> Dict[str, Any]:
+    if not SHAZAM_API_KEY:
+        raise HTTPException(status_code=500, detail="SHAZAM_API_KEY is not set")
+    if not file and not url:
+        raise HTTPException(status_code=400, detail="Audio file or URL required")
+
+    headers = {"Authorization": f"Bearer {SHAZAM_API_KEY}"}
+    data = None
+    files = None
+    if file:
+        content = await file.read()
+        files = {"file": (file.filename or "audio.webm", content, file.content_type or "audio/webm")}
+    else:
+        data = {"url": url}
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(f"{SHAZAM_BASE_URL}/recognize", headers=headers, data=data, files=files)
+
+    if response.status_code != 200:
+        detail = "Shazam recognize failed"
+        try:
+            detail = response.json().get("detail") or response.text or detail
+        except Exception:
+            pass
+        status = response.status_code
+        if status in {400, 401, 403, 413}:
+            raise HTTPException(status_code=status, detail=detail)
+        raise HTTPException(status_code=500, detail=detail)
+    return response.json()
+
+
+async def _shazam_poll(uuid: str, max_attempts: int = 10, delay_seconds: float = 2.5) -> Dict[str, Any]:
+    headers = {"Authorization": f"Bearer {SHAZAM_API_KEY}"}
+    async with httpx.AsyncClient(timeout=30) as client:
+        for _ in range(max_attempts):
+            response = await client.post(f"{SHAZAM_BASE_URL}/results/{uuid}", headers=headers)
+            if response.status_code != 200:
+                raise HTTPException(status_code=500, detail="Shazam results failed")
+            data = response.json()
+            if data.get("status") == "completed":
+                return data
+            await asyncio.sleep(delay_seconds)
+    return {"status": "processing", "results": []}
+
 
 
 @app.get("/openlibrary/authors/{author_id}")
@@ -884,6 +973,61 @@ async def ai_song_recommend(payload: RecommendPayload) -> Dict[str, Any]:
     )
     reply = await _ollama_chat(full_prompt)
     return {"reply": reply}
+
+
+@app.post("/shazam/recognize")
+async def shazam_recognize(file: Optional[UploadFile] = File(default=None), url: Optional[str] = Form(default=None)) -> Dict[str, Any]:
+    result = await _shazam_recognize(file, url)
+    uuid = result.get("uuid")
+    if not uuid:
+        raise HTTPException(status_code=500, detail="Shazam did not return a UUID")
+
+    data = await _shazam_poll(uuid)
+    results = data.get("results") or []
+    track = None
+    if isinstance(results, list) and results:
+        track = results[0].get("track") if isinstance(results[0], dict) else None
+
+    if not track:
+        return {"status": data.get("status", "completed"), "track": None, "logged": False}
+
+    title = track.get("title") if isinstance(track, dict) else None
+    artist = track.get("subtitle") if isinstance(track, dict) else None
+    if not title or not artist:
+        return {"status": data.get("status", "completed"), "track": track, "logged": False}
+
+    await _ensure_song_tables()
+    image_url = await _lastfm_track_image(title, artist)
+    already_logged = await _exists_by_song(SONG_LOGS_TABLE, title, artist)
+    logged = False
+    if not already_logged:
+        now = datetime.now(timezone.utc)
+        log_id = str(uuid4())
+        await _harperdb_request(
+            {
+                "operation": "insert",
+                "schema": DB_SCHEMA,
+                "table": SONG_LOGS_TABLE,
+                "records": [
+                    {
+                        "id": log_id,
+                        "track": title,
+                        "artist": artist,
+                        "image_url": image_url,
+                        "listened_at": now.isoformat(),
+                        "created_at": now.isoformat(),
+                    }
+                ],
+            }
+        )
+        logged = True
+
+    return {
+        "status": data.get("status", "completed"),
+        "track": {**track, "image_url": image_url} if isinstance(track, dict) else track,
+        "logged": logged,
+        "already_logged": already_logged,
+    }
 
 
 @app.post("/ai/book-recommend")
