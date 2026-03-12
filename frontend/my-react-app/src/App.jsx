@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import App2 from './App2.jsx'
 import App3 from './App3.jsx'
 import App4 from './App4.jsx'
+import PixelBlast from './components/PixelBlast.jsx'
 
 const API_BASE = 'http://localhost:8000'
 const IMAGE_BASE = 'https://image.tmdb.org/t/p/w500'
@@ -41,6 +42,7 @@ const App = () => {
   const [logStatus, setLogStatus] = useState('')
   const historyReady = useRef(false)
   const skipHistoryPush = useRef(false)
+  const isHubView = view === 'hub'
   const isSongView = ['songs', 'listenlist', 'logged-songs', 'log-song'].includes(view)
   const isBookView = ['books', 'booklist', 'logged-books', 'log-book'].includes(view)
   const isWhatLogView = view !== 'hub' && view !== 'whatsong'
@@ -125,6 +127,16 @@ const App = () => {
     }
     window.history.pushState({ view }, '')
   }, [view])
+
+  useEffect(() => {
+    const appRoot = document.getElementById('app')
+    document.body.classList.toggle('hub-mode', isHubView)
+    appRoot?.classList.toggle('hub-shell', isHubView)
+    return () => {
+      document.body.classList.remove('hub-mode')
+      appRoot?.classList.remove('hub-shell')
+    }
+  }, [isHubView])
 
   const onSearch = async (event) => {
     event.preventDefault()
@@ -258,70 +270,90 @@ const App = () => {
   const featuredMovie = useMemo(() => trending[0] || null, [trending])
 
   return (
-    <div className="page">
-      <header className="topbar">
-        {view !== 'hub' ? (
+    <div className={`page ${isHubView ? 'page-hub' : ''}`}>
+      {view !== 'hub' && (
+        <header className="topbar">
           <div className="brand">
             <span className="brand-mark">W</span>
             <span className="brand-name">WhatLog</span>
           </div>
-        ) : (
-          <div></div>
-        )}
-        {view !== 'landing' && isWhatLogView && (
-          <nav className="nav">
-            {isSongView ? (
-              <>
-                <button className={`nav-btn ${view === 'songs' ? 'active' : ''}`} onClick={() => setView('songs')}>
-                  Home
-                </button>
-                <button className={`nav-btn ${view === 'listenlist' ? 'active' : ''}`} onClick={() => setView('listenlist')}>
-                  Listenlist
-                </button>
-                <button className={`nav-btn ${view === 'logged-songs' ? 'active' : ''}`} onClick={() => setView('logged-songs')}>
-                  Logged Songs
-                </button>
-              </>
-            ) : isBookView ? (
-              <>
-                <button className={`nav-btn ${view === 'books' ? 'active' : ''}`} onClick={() => setView('books')}>
-                  Home
-                </button>
-                <button className={`nav-btn ${view === 'booklist' ? 'active' : ''}`} onClick={() => setView('booklist')}>
-                  Booklist
-                </button>
-                <button className={`nav-btn ${view === 'logged-books' ? 'active' : ''}`} onClick={() => setView('logged-books')}>
-                  Logged Books
-                </button>
-              </>
-            ) : (
-              <>
-                <button className={`nav-btn ${view === 'movies' ? 'active' : ''}`} onClick={() => setView('movies')}>
-                  Home
-                </button>
-                <button className={`nav-btn ${view === 'watchlist' ? 'active' : ''}`} onClick={() => setView('watchlist')}>
-                  Watchlist
-                </button>
-                <button className={`nav-btn ${view === 'logged' ? 'active' : ''}`} onClick={() => setView('logged')}>
-                  Logged Films
-                </button>
-              </>
-            )}
-          </nav>
-        )}
-      </header>
+          {view !== 'landing' && isWhatLogView && (
+            <nav className="nav">
+              {isSongView ? (
+                <>
+                  <button className={`nav-btn ${view === 'songs' ? 'active' : ''}`} onClick={() => setView('songs')}>
+                    Home
+                  </button>
+                  <button className={`nav-btn ${view === 'listenlist' ? 'active' : ''}`} onClick={() => setView('listenlist')}>
+                    Listenlist
+                  </button>
+                  <button className={`nav-btn ${view === 'logged-songs' ? 'active' : ''}`} onClick={() => setView('logged-songs')}>
+                    Logged Songs
+                  </button>
+                </>
+              ) : isBookView ? (
+                <>
+                  <button className={`nav-btn ${view === 'books' ? 'active' : ''}`} onClick={() => setView('books')}>
+                    Home
+                  </button>
+                  <button className={`nav-btn ${view === 'booklist' ? 'active' : ''}`} onClick={() => setView('booklist')}>
+                    Booklist
+                  </button>
+                  <button className={`nav-btn ${view === 'logged-books' ? 'active' : ''}`} onClick={() => setView('logged-books')}>
+                    Logged Books
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button className={`nav-btn ${view === 'movies' ? 'active' : ''}`} onClick={() => setView('movies')}>
+                    Home
+                  </button>
+                  <button className={`nav-btn ${view === 'watchlist' ? 'active' : ''}`} onClick={() => setView('watchlist')}>
+                    Watchlist
+                  </button>
+                  <button className={`nav-btn ${view === 'logged' ? 'active' : ''}`} onClick={() => setView('logged')}>
+                    Logged Films
+                  </button>
+                </>
+              )}
+            </nav>
+          )}
+        </header>
+      )}
 
       {view === 'hub' && (
-        <section className="landing-hero landing-hub">
-          <div className="landing-water"></div>
-          <div className="landing-content">
-            <p className="eyebrow">Welcome to What</p>
-            <h1>The home for the What platform.</h1>
-            <p className="lead">Choose a product to jump in.</p>
-          </div>
-          <div className="landing-actions">
-            <button className="primary" onClick={() => setView('landing')}>WhatLog</button>
-            <button className="ghost" onClick={() => setView('whatsong')}>WhatSong</button>
+        <section className="hub-template">
+          <div className="hub-stage">
+            <PixelBlast
+              className="hub-pixel-blast"
+              variant="square"
+              pixelSize={4}
+              color="#33c7ff"
+              patternScale={2}
+              patternDensity={1}
+              pixelJitter={0.18}
+              enableRipples={true}
+              rippleSpeed={0.52}
+              rippleThickness={0.15}
+              rippleIntensity={2.3}
+              speed={0.5}
+              edgeFade={0.25}
+              pointerRadius={0.2}
+              hoverStrength={1.45}
+              dragRippleRate={22}
+              clickBurst={10}
+              transparent={true}
+              antialias={true}
+            />
+            <div className="hub-content">
+              <p className="hub-eyebrow">Welcome to the platform</p>
+              <h1 className="hub-title">WHAT</h1>
+              <p className="hub-lead">Choose where you want to start.</p>
+              <div className="hub-actions">
+                <button className="primary" onClick={() => setView('landing')}>WhatLog</button>
+                <button className="ghost" onClick={() => setView('whatsong')}>WhatSong</button>
+              </div>
+            </div>
           </div>
         </section>
       )}
